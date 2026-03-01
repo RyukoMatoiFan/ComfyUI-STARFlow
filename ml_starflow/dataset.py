@@ -31,8 +31,9 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 # from misc import print, xprint  # Not needed for our use case
 # from misc.condition_utils import get_camera_condition, get_point_condition, get_wind_condition  # Not needed
 
-# Initialize multiprocessing manager
-manager = torch.multiprocessing.Manager()
+# Multiprocessing manager - initialized lazily, not at import time,
+# to avoid spawning a subprocess when ComfyUI loads this module.
+manager = None
 
 # ==== helpers ==== #
 
