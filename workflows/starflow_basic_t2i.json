@@ -5,36 +5,6 @@
   "last_link_id": 9,
   "nodes": [
     {
-      "id": 7,
-      "type": "Note",
-      "pos": [
-        -521.2963413185764,
-        18.62943364590417
-      ],
-      "size": [
-        544.473188918686,
-        139.39395655104414
-      ],
-      "flags": {},
-      "order": 0,
-      "mode": 0,
-      "inputs": [],
-      "outputs": [],
-      "properties": {
-        "text": "",
-        "ue_properties": {
-          "widget_ue_connectable": {},
-          "version": "7.5.2",
-          "input_ue_unconnectable": {}
-        }
-      },
-      "widgets_values": [
-        "STARFlow Basic Text-to-Image Workflow\n\nRequirements:\n1. STARFlow checkpoint in models/starflow/ or models/diffusion_models/\n2. FLAN-T5-XL encoder weights via models/text_encoders/\n3. SD VAE (use ComfyUI's VAELoader)"
-      ],
-      "color": "#432",
-      "bgcolor": "#233"
-    },
-    {
       "id": 3,
       "type": "VAELoader",
       "pos": [

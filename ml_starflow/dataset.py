@@ -207,7 +207,7 @@ class ImageTarDataset(Dataset):
                             items["coordy"] = line[all_maps["coordy"]]
                         
                     if edit:
-                        if line[all_maps['visual_file']] != 'none': continue  # TODO: for now, we only support one image, no visual clue    
+                        if line[all_maps['visual_file']] != 'none': continue  # only single-image edits are supported (no visual clue)
                         items['edit_instruction'] = line[all_maps['edit_instruction']]
                         items['edited_file'] = line[all_maps['edited_file']]
                     all_lines.append(items)
@@ -323,7 +323,7 @@ class ImageTarDataset(Dataset):
                 out_fps = out_fps[0]
             else:
                 out_fps = random.choice(out_fps)  # randomly choose one fps from the list            
-            assert img_file.endswith('.mp4'), "Only support mp4 video for now"   
+            assert img_file.endswith('.mp4'), "Only mp4 video is supported"
             try:
                 with tar.extractfile(img_file) as video_data:
                     with ram_temp_file(video_data.read()) as tmp_path:

@@ -5,6 +5,7 @@ Implements custom nodes for STARFlow text-to-image generation.
 """
 
 import os
+import math
 from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
@@ -14,10 +15,72 @@ import comfy.model_management as mm
 from transformers import AutoConfig, T5Tokenizer, T5EncoderModel
 from safetensors.torch import load_file
 
+def _nearest_multiple(x: float, base: int = 8) -> int:
+    return int(round(x / base)) * base
+
+
+def aspect_ratio_to_image_size(target_size, ratio, multiple=8):
+    if ratio is None:
+        return target_size, target_size
+    if isinstance(ratio, str):
+        rw, rh = map(int, ratio.split(":"))
+        ratio = rw / rh
+    area = target_size ** 2
+    out_h = _nearest_multiple(math.sqrt(area / ratio), multiple)
+    out_w = _nearest_multiple(math.sqrt(area * ratio), multiple)
+    return out_h, out_w
+
+
+def preprocess_text(text, use_template=False, aspect_ratio=None, fps=None, noise_std=None):
+    modes = ["an image"] * len(text)
+    if fps is not None:
+        if isinstance(fps, torch.Tensor):
+            fps = [int(f) for f in fps.tolist()]
+        elif isinstance(fps, int):
+            fps = [fps] * len(text)
+        modes = ["a video" if f > 0 else "an image" for f in fps]
+        text = [f"A video with {f} fps:\n{txt}\n" if f > 0 else f"An image:\n{txt}\n"
+                for txt, f in zip(text, fps)]
+    if noise_std is not None:
+        if isinstance(noise_std, torch.Tensor):
+            noise_std = [int(n * 1000) for n in noise_std.view(-1).tolist()]
+        elif isinstance(noise_std, float):
+            noise_std = [int(noise_std * 1000)] * len(text)
+        text = [f"Noise Level {n}:\n{txt}" for n, txt in zip(noise_std, text)]
+    if aspect_ratio is not None:
+        text = [f"{txt}\n in a {aspect_ratio} aspect ratio.\n" for txt in text]
+    if use_template:
+        template = "<start_of_turn>user\nPlease generate {mode} about: {prompt}<end_of_turn>\n<start_of_turn>model\n"
+        text = [template.format(prompt=txt, mode=mode) for txt, mode in zip(text, modes)]
+    return text
+
+
+@torch.no_grad()
+def encode_text(text_encoder, tokenizer, text, max_length, device, return_tokens=False, **kwargs):
+    text = preprocess_text(text, **kwargs)
+    tokenized = tokenizer(text, padding="max_length", truncation=True,
+                          return_tensors="pt", max_length=max_length)
+    tokenized = {key: value.to(device) for key, value in tokenized.items()}
+    y = text_encoder(**tokenized).last_hidden_state
+    y = y * tokenized["attention_mask"].unsqueeze(-1)
+    return (y, tokenized) if return_tokens else y
+
+
+@torch.no_grad()
+def add_noise(x, noise_std=0.3, noise_type="gaussian", cond_noise_level=False):
+    if isinstance(x, list):
+        return zip(*[add_noise(xi, noise_std, noise_type) for xi in x])
+    if noise_type == "gaussian":
+        noise = noise_std * torch.randn_like(x)
+        return x + noise, noise
+    if noise_type == "uniform":
+        noise = torch.rand_like(x)
+        return ((x + 1) * (255 / 2) + noise) / 256 * 2 - 1, noise
+    raise NotImplementedError(noise_type)
+
+
 # Import ml_starflow components
 from .ml_starflow.utils.model_setup import setup_transformer
-from .ml_starflow.dataset import aspect_ratio_to_image_size
-from .ml_starflow.utils.common import preprocess_text, encode_text, add_noise
 try:
     from .starflow_config import get_config_args, get_config_names
 except Exception:
