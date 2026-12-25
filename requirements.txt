@@ -1,4 +1,4 @@
 # Dependencies already provided by ComfyUI (torch, einops, safetensors) are intentionally
-not pinned here to avoid replacing ComfyUI's runtime.
+# not pinned here to avoid replacing ComfyUI's runtime.
 transformers>=4.40
 sentencepiece>=0.2

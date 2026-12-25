@@ -1,15 +1,12 @@
 #
-# Text pipeline ported from Apple ml-starflow utils/common.py::preprocess_text
-# and utils/common.py::encode_text (commit 20984834c1a68ee679faa8ed9cda2842f02b042d),
-# restricted to the single text encoder used by STARFlow-V (google/flan-t5-xl,
-# a plain HF encoder-only model, no chat-template / Gemma / label-embedding path).
+# Text pipeline ported from Apple ml-starflow (commit 20984834c1a68ee679faa8ed9cda2842f02b042d).
 # For licensing see accompanying LICENSE file.
 # Copyright (C) 2025 Apple Inc. All Rights Reserved.
 #
 """
 Prompt wrapping and FLAN-T5-XL text encoding for STARFlow-V.
 
-Exact upstream wrapping order (verified against utils/common.py):
+Exact upstream wrapping order:
     1. fps wrap:        "A video with {fps} fps:\n{prompt}\n"   (only if fps is not None)
     2. noise prepend:   "Noise Level {int(noise_std*1000)}:\n{wrapped}"
     3. aspect append:   "{wrapped}\n in a {aspect_ratio} aspect ratio.\n"
@@ -23,6 +20,8 @@ import os
 from typing import List, Optional, Union
 
 import torch
+
+from ..comfy_integration.runtime import loaded_encoder, text_patcher
 
 
 def preprocess_text(
@@ -101,24 +100,15 @@ class STARFlowVTextEncoder:
         self.model.requires_grad_(False)
         self.model.eval()
 
-        self.device = torch.device("cpu")
-        self.load_device = torch.device("cpu")
-
-    def to(self, device):
-        self.model.to(device)
-        self.device = torch.device(device)
-        return self
-
-    def model_size(self) -> int:
-        return sum(p.numel() * p.element_size() for p in self.model.parameters())
+        self.patcher = text_patcher(self.model)
 
     @torch.no_grad()
     def encode(self, prompts: List[str], txt_size: int, device,
                aspect_ratio: Optional[str] = None,
                fps: Optional[int] = None,
                noise_std: Optional[float] = None) -> torch.Tensor:
-        self.model.to(device)
-        return encode_text(
-            self.model, self.tokenizer, prompts, txt_size, device,
-            aspect_ratio=aspect_ratio, fps=fps, noise_std=noise_std,
-        )
+        with loaded_encoder(self.model, self.patcher, device):
+            return encode_text(
+                self.model, self.tokenizer, prompts, txt_size, device,
+                aspect_ratio=aspect_ratio, fps=fps, noise_std=noise_std,
+            ).cpu()

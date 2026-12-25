@@ -135,7 +135,7 @@ def _open_single_safetensors(path: str):
 
 def _open_sharded_safetensors(index_path: str):
     from safetensors import safe_open
-    with open(index_path, "r") as f:
+    with open(index_path, "r", encoding="utf-8") as f:
         index = json.load(f)
     weight_map = index["weight_map"]
     shard_dir = os.path.dirname(index_path)
@@ -181,11 +181,11 @@ def _open_checkpoint(checkpoint_path: str):
             return _open_single_safetensors(single)
         raise CheckpointFormatError(f"no model.safetensors[.index.json] found in {checkpoint_path}")
 
-    if checkpoint_path.endswith(".index.json"):
+    if checkpoint_path.lower().endswith(".index.json"):
         return _open_sharded_safetensors(checkpoint_path)
-    if checkpoint_path.endswith(".safetensors"):
+    if checkpoint_path.lower().endswith(".safetensors"):
         return _open_single_safetensors(checkpoint_path)
-    if checkpoint_path.endswith(".pth") or checkpoint_path.endswith(".pt"):
+    if checkpoint_path.lower().endswith(".pth") or checkpoint_path.lower().endswith(".pt"):
         return _open_pth(checkpoint_path)
     raise CheckpointFormatError(f"unrecognized checkpoint format for {checkpoint_path}")
 

@@ -66,11 +66,10 @@ def validate_video_latent_shape(latent: torch.Tensor, cfg: Optional[STARFlowVCon
     b, c, t, h, w = latent.shape
     if c != cfg.channel_size:
         raise ValueError(f"expected {cfg.channel_size} latent channels (Wan2.2 TI2V), got {c}")
-    spatial = cfg.vae_downsample_factor // cfg.patch_size
-    if h % max(spatial // cfg.vae_downsample_factor, 1) != 0:
-        pass  # spatial patch-size divisibility is checked at the pixel level upstream of the VAE
-    if (t - 1) % 1 != 0 or t < 1:
-        raise ValueError(f"invalid temporal latent length {t}")
+    if min(b, t, h, w) <= 0:
+        raise ValueError(f"video latent dimensions must be positive, got {tuple(latent.shape)}")
+    if cfg.patch_size <= 0 or h % cfg.patch_size or w % cfg.patch_size:
+        raise ValueError(f"latent spatial dimensions must be divisible by patch size {cfg.patch_size}")
 
 
 def comfy_latent_to_starflow(latent: torch.Tensor, cfg: Optional[STARFlowVConfig] = None) -> torch.Tensor:

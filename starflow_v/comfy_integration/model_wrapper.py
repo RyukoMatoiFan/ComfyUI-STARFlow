@@ -7,14 +7,17 @@ from typing import Optional
 
 import torch
 
+from .runtime import load_transformer
+
 
 class STARFlowVModelWrapper:
     def __init__(self, model: torch.nn.Module, cfg, load_device: Optional[torch.device] = None,
-                 offload_device: Optional[torch.device] = None):
+                 offload_device: Optional[torch.device] = None, low_vram: bool = False):
         import comfy.model_management as mm
         from comfy.model_patcher import ModelPatcher
 
         self.cfg = cfg
+        self.low_vram = low_vram
         load_device = load_device or mm.get_torch_device()
         offload_device = offload_device or mm.unet_offload_device()
         if not hasattr(model, "device"):
@@ -22,10 +25,8 @@ class STARFlowVModelWrapper:
         size = mm.module_size(model)
         self.patcher = ModelPatcher(model, load_device=load_device, offload_device=offload_device, size=size)
 
-    def load(self) -> torch.nn.Module:
-        import comfy.model_management as mm
-        mm.load_models_gpu([self.patcher])
-        return self.patcher.model
+    def load(self, memory_required: int = 0) -> torch.nn.Module:
+        return load_transformer(self.patcher, self.low_vram, memory_required)
 
     @property
     def device(self) -> torch.device:

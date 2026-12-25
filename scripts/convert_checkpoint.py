@@ -141,7 +141,7 @@ def convert(input_path: str, output_dir: str, max_shard_size_gb: float,
         },
         "weight_map": weight_map,
     }
-    with open(index_path, "w") as f:
+    with open(index_path, "w", encoding="utf-8") as f:
         json.dump(index, f, indent=2, sort_keys=True)
     print(f"Wrote index: {index_path}")
 

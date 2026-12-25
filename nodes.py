@@ -6,13 +6,14 @@ Implements custom nodes for STARFlow text-to-image generation.
 
 import os
 import math
+import pickle
+from contextlib import nullcontext
 from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 import numpy as np
 import folder_paths
 import comfy.model_management as mm
-from transformers import AutoConfig, T5Tokenizer, T5EncoderModel
 from safetensors.torch import load_file
 
 def _nearest_multiple(x: float, base: int = 8) -> int:
@@ -81,6 +82,15 @@ def add_noise(x, noise_std=0.3, noise_type="gaussian", cond_noise_level=False):
 
 # Import ml_starflow components
 from .ml_starflow.utils.model_setup import setup_transformer
+from .starflow_v.comfy_integration.runtime import (
+    SamplingProgress, load_transformer, loaded_encoder, sampling_steps, text_patcher,
+)
+from .starflow_v.model.build import _default_dtype
+from .starflow_v.nodes.text_encoder_loader import _list_text_encoder_dirs, _resolve_text_encoder_dir
+from .starflow_v.text.encoder import STARFlowVTextEncoder
+
+_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+
 try:
     from .starflow_config import get_config_args, get_config_names
 except Exception:
@@ -238,9 +248,13 @@ def _build_args_from_config(config_args):
 
 
 def _load_state_dict(path):
-    if path.endswith(".safetensors"):
+    if os.fspath(path).lower().endswith(".safetensors"):
         return load_file(path)
-    return torch.load(path, map_location="cpu")
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True)
+    except (pickle.UnpicklingError, EOFError) as exc:
+        raise ValueError("Cannot safely load this checkpoint. Use tensor-only weights or safetensors.") from exc
+
 
 def _get_checkpoint_choices():
     seen = set()
@@ -303,6 +317,8 @@ def _prepare_input_image(image, height, width, vae, device, noise_std):
 
 def _apply_denoising(model, x_chunk, y_batch, text_encoder, tokenizer, args,
                      text_encoder_kwargs, sigma_curr, sigma_next=0):
+    if sigma_curr is None or sigma_curr <= 0:
+        return x_chunk
     noise_std_const = 0.3  # constant used for noise levels in official code
     if isinstance(y_batch, torch.Tensor):
         y_ = y_batch
@@ -313,7 +329,7 @@ def _apply_denoising(model, x_chunk, y_batch, text_encoder, tokenizer, args,
             y_batch,
             args.txt_size,
             text_encoder.device,
-            **text_encoder_kwargs,
+            **{**text_encoder_kwargs, "noise_std": sigma_curr},
         )
     else:
         y_ = None
@@ -332,52 +348,48 @@ def _apply_denoising(model, x_chunk, y_batch, text_encoder, tokenizer, args,
             ),
         )
 
-    if sigma_curr is not None and isinstance(y_batch, (list, type(None))):
-        text_encoder_kwargs["noise_std"] = sigma_curr
     denoiser_output = model(x_chunk, y_, denoiser=True)
     return x_chunk - denoiser_output * noise_std_const * (sigma_curr - sigma_next) / sigma_curr
 
 
+@torch.inference_mode(False)
 def _self_denoise(model, samples, y, noise_std=0.1, lr=1, steps=1,
                   disable_learnable_denoiser=False):
     if steps == 0:
         return samples
 
-    outputs = []
-    x = samples.clone()
-    lr = noise_std ** 2 * lr
-    with torch.enable_grad():
-        x.requires_grad = True
+    was_training = model.training
+    # Saved weights must follow their operations back to the compute device
+    # during backward even when each block is offloaded after forward.
+    saved = torch.autograd.graph.save_on_cpu() if getattr(model, "offload_device", None) else nullcontext()
+    try:
         model.train()
-        z, _, _, logdets = model(x, y)
-        loss = model.get_loss(z, logdets)["loss"] * 65536
-        grad = float(samples.numel()) / 65536 * torch.autograd.grad(loss, [x])[0]
-        outputs += [(x - grad * lr).detach()]
-    x = torch.cat(outputs, -1)
-    return x
+        with torch.enable_grad(), saved:
+            x = samples.detach().clone().requires_grad_(True)
+            if isinstance(y, torch.Tensor) and y.is_inference():
+                y = y.clone()
+            z, _, _, logdets = model(x, y)
+            loss = model.get_loss(z, logdets)["loss"]
+            grad, = torch.autograd.grad(loss * 65536, x)
+            return (x - grad * (samples.numel() / 65536 * noise_std ** 2 * lr)).detach()
+    finally:
+        model.train(was_training)
 
 
 def _process_denoising(samples, y, args, model, text_encoder, tokenizer,
                        text_encoder_kwargs, noise_std):
-    if not (
-        args.finetuned_vae == "none"
-        and getattr(args, "vae_adapter", None) is None
-        and getattr(args, "return_sequence", 0) == 0
-    ):
-        return samples
+    db = getattr(args, "denoising_batch_size", 1)
+    if (db <= 0 or noise_std <= 0 or getattr(args, "return_sequence", False)
+            or getattr(args, "finetuned_vae", None) not in (None, "", "none")
+            or getattr(args, "vae_adapter", None) is not None):
+        return samples.to(mm.intermediate_device())
 
-    torch.cuda.empty_cache()
-    assert isinstance(samples, torch.Tensor)
-    samples = samples.cpu()
-
-    b = samples.size(0)
-    db = max(1, min(getattr(args, "denoising_batch_size", 1), b))
+    mm.soft_empty_cache()
     denoised_samples = []
     is_video = samples.dim() == 5
-
-    for j in range(b // db):
-        x_all = torch.clone(samples[j * db : (j + 1) * db]).detach().cuda()
-        y_batch = y[j * db : (j + 1) * db] if y is not None else None
+    for start in range(0, samples.size(0), db):
+        x_all = samples[start:start + db].detach().clone()
+        y_batch = y[start:start + db] if y is not None else None
 
         if is_video:
             s_idx, overlap = 0, 0
@@ -405,7 +417,7 @@ def _process_denoising(samples, y, args, model, text_encoder, tokenizer,
                     if getattr(args, "denoiser_window", None) is None
                     else args.denoiser_window
                 )
-                s_idx += steps - overlap
+                s_idx += max(1, steps - overlap)
         else:
             x_all = _apply_denoising(
                 model,
@@ -418,10 +430,9 @@ def _process_denoising(samples, y, args, model, text_encoder, tokenizer,
                 noise_std,
             )
 
-        torch.cuda.empty_cache()
-        denoised_samples.append(x_all.detach().cpu())
+        denoised_samples.append(x_all.detach().to(mm.intermediate_device()))
 
-    return torch.cat(denoised_samples, dim=0).cuda()
+    return torch.cat(denoised_samples, dim=0)
 
 
 class STARFlowCheckpointLoader:
@@ -456,6 +467,8 @@ class STARFlowCheckpointLoader:
                     "max": 8192,
                     "tooltip": "Text encoder hidden size (2048 for FLAN-T5-XL)"
                 }),
+                "dtype": (list(_DTYPES), {"default": "bf16"}),
+                "low_vram": ("BOOLEAN", {"default": False}),
             },
         }
 
@@ -465,12 +478,15 @@ class STARFlowCheckpointLoader:
     CATEGORY = "STARFlow"
     DESCRIPTION = "Loads a STARFlow transformer model checkpoint with configuration"
 
-    def load_checkpoint(self, checkpoint_name, config_name, vae_downscale=8, text_dim=2048):
+    @torch.inference_mode(False)
+    def load_checkpoint(self, checkpoint_name, config_name, vae_downscale=8, text_dim=2048,
+                        dtype="bf16", low_vram=False):
+        from comfy.model_patcher import ModelPatcher
+
         # Load config preset
         config_args = _parse_config_args(get_config_args(config_name))
         args = _build_args_from_config(config_args)
 
-        # Initialize model
         device = mm.get_torch_device()
 
         if args.img_size % vae_downscale != 0:
@@ -479,13 +495,11 @@ class STARFlowCheckpointLoader:
             )
         latent_img_size = args.img_size // vae_downscale
         model_args = SimpleNamespace(**{**vars(args), "img_size": latent_img_size})
-        model = setup_transformer(
-            model_args,
-            dist=None,
-            txt_dim=text_dim,
-            use_checkpoint=0,
-            use_checkpoint_mlp=None,
-        )
+        with _default_dtype(_DTYPES[dtype]):
+            model = setup_transformer(
+                model_args, dist=None, txt_dim=text_dim,
+                use_checkpoint=0, use_checkpoint_mlp=None,
+            )
 
         # Load checkpoint
         checkpoint_path = _resolve_checkpoint_path(checkpoint_name)
@@ -498,15 +512,13 @@ class STARFlowCheckpointLoader:
             state_dict = state_dict['state_dict']
 
         model.load_state_dict(state_dict, strict=False)
-        model.eval()
-        model = model.to(device)
-
-        # Disable gradients
-        for param in model.parameters():
-            param.requires_grad = False
+        model.eval().requires_grad_(False)
+        patcher = ModelPatcher(model, load_device=device, offload_device=mm.unet_offload_device())
 
         return ({
             "model": model,
+            "patcher": patcher,
+            "low_vram": low_vram,
             "config": args,
             "image_size": args.img_size,
             "latent_size": latent_img_size,
@@ -525,9 +537,12 @@ class STARFlowT5TextEncode:
 
     @classmethod
     def INPUT_TYPES(cls):
+        choices = folder_paths.get_filename_list("text_encoders") + [
+            name for name in _list_text_encoder_dirs() if not name.startswith("<")
+        ]
         return {
             "required": {
-                "t5_model": (folder_paths.get_filename_list("text_encoders"),   
+                "t5_model": (choices,
                     {"tooltip": "T5-XL model file from models/text_encoders/ (e.g., flan-t5-xl.safetensors)"}),
                 "text": ("STRING", {
                     "multiline": True,
@@ -569,96 +584,33 @@ class STARFlowT5TextEncode:
         device = mm.text_encoder_device()
         dtype = mm.text_encoder_dtype(device)
 
-        resolved_path = folder_paths.get_full_path_or_raise("text_encoders", t5_model)
-        t5_repo = "google/flan-t5-xl"
-
-        cache_key = resolved_path
-        # Load T5-XL model (with caching)
-        if cache_key not in self._t5_cache:
-            print(f"Loading T5-XL model: {resolved_path}")
-
-            # Initialize T5-XL model architecture (not XXL!)
-            # T5-XL has: d_model=2048, num_heads=32, d_ff=5120
-            config = AutoConfig.from_pretrained(t5_repo)
-            text_encoder = T5EncoderModel(config)
-
-            # Load weights from safetensors
-            if resolved_path.endswith('.safetensors'):
-                state_dict = load_file(resolved_path)
-                if any(k.startswith("decoder.") for k in state_dict.keys()):
-                    print(
-                        "Warning: T5 weights look like decoder weights. "
-                        "Use an encoder-only file (e.g., models--google--flan-t5-xl--text_encoder.safetensors)."
-                    )
-                missing, unexpected = text_encoder.load_state_dict(state_dict, strict=False)
-                if missing or unexpected:
-                    print(f"T5 load_state_dict missing={len(missing)} unexpected={len(unexpected)}")
+        path = _resolve_text_encoder_dir(t5_model)
+        if not os.path.isdir(path):
+            path = folder_paths.get_full_path_or_raise("text_encoders", t5_model)
+        key = (path, dtype, device)
+        if key not in self._t5_cache:
+            if os.path.isdir(path):
+                encoder = STARFlowVTextEncoder(path, dtype)
+                tokenizer, text_encoder, patcher = encoder.tokenizer, encoder.model, encoder.patcher
             else:
-                # Try loading as pytorch checkpoint
-                state_dict = torch.load(resolved_path, map_location="cpu")
-                if 'model' in state_dict:
-                    state_dict = state_dict['model']
-                text_encoder.load_state_dict(state_dict, strict=False)
+                from transformers import AutoConfig, T5EncoderModel, T5Tokenizer
 
-            # Load tokenizer (uses HF cache, very small download)
-            tokenizer = T5Tokenizer.from_pretrained(t5_repo)
+                repo = "google/flan-t5-xl"
+                tokenizer = T5Tokenizer.from_pretrained(repo)
+                text_encoder = T5EncoderModel(AutoConfig.from_pretrained(repo))
+                weights = _load_state_dict(path)
+                text_encoder.load_state_dict(weights.get("model", weights), strict=False)
+                text_encoder.to(dtype=dtype).eval().requires_grad_(False)
+                patcher = text_patcher(text_encoder)
+            self._t5_cache.clear()
+            self._t5_cache[key] = (tokenizer, text_encoder, patcher)
 
-            text_encoder.to(device=device, dtype=dtype)
-            text_encoder.eval()
-
-            # Disable gradients
-            for param in text_encoder.parameters():
-                param.requires_grad = False
-
-            self._t5_cache[cache_key] = (tokenizer, text_encoder)
-            print("T5-XL model loaded successfully!")
-
-        tokenizer, text_encoder = self._t5_cache[cache_key]
-
-        # Preprocess text with aspect ratio (STARFlow style)
-        text_list = [text]
-        processed_text = preprocess_text(
-            text_list,
-            aspect_ratio=aspect_ratio,
-            noise_std=noise_std if cond_noise_level else None,
-        )
-
-        # Tokenize
-        tokenized = tokenizer(
-            processed_text,
-            padding="max_length",
-            truncation=True,
-            return_tensors="pt",
-            max_length=max_length
-        )
-        tokenized = {k: v.to(device) for k, v in tokenized.items()}
-
-        # Encode text
-        with torch.no_grad():
-            # Positive embedding
-            embeddings_pos = text_encoder(**tokenized).last_hidden_state
-            # Mask padding tokens
-            embeddings_pos = embeddings_pos * tokenized['attention_mask'].unsqueeze(-1)
-
-            # Negative embedding (empty prompt for CFG)
-            empty_text = preprocess_text(
-                [""],
-                aspect_ratio=aspect_ratio,
-                noise_std=noise_std if cond_noise_level else None,
-            )
-            empty_tokenized = tokenizer(
-                empty_text,
-                padding="max_length",
-                truncation=True,
-                return_tensors="pt",
-                max_length=max_length
-            )
-            empty_tokenized = {k: v.to(device) for k, v in empty_tokenized.items()}
-            embeddings_neg = text_encoder(**empty_tokenized).last_hidden_state
-            embeddings_neg = embeddings_neg * empty_tokenized['attention_mask'].unsqueeze(-1)
-
-            # Concatenate for CFG: [positive, negative]
-            embeddings = torch.cat([embeddings_pos, embeddings_neg], dim=0)
+        tokenizer, text_encoder, patcher = self._t5_cache[key]
+        with loaded_encoder(text_encoder, patcher, device):
+            embeddings = encode_text(
+                text_encoder, tokenizer, [text, ""], max_length, device,
+                aspect_ratio=aspect_ratio, noise_std=noise_std if cond_noise_level else None,
+            ).to(mm.intermediate_device())
 
         # Create conditioning dict with metadata
         conditioning = {
@@ -670,8 +622,6 @@ class STARFlowT5TextEncode:
                 "text": text,
             }
         }
-        conditioning["tokenizer"] = tokenizer
-        conditioning["text_encoder"] = text_encoder
 
         return (conditioning,)
 
@@ -726,7 +676,7 @@ class STARFlowSampler:
                 }),
                 "attn_temp": ("FLOAT", {
                     "default": 1.0,
-                    "min": -1.0,
+                    "min": 0.01,
                     "max": 10.0,
                     "step": 0.1,
                     "tooltip": "Attention temperature (for non-Jacobi mode)"
@@ -768,6 +718,7 @@ class STARFlowSampler:
                     "max": 1024,
                     "tooltip": "Context length for video Jacobi sampling"       
                 }),
+                "batch_size": ("INT", {"default": 1, "min": 1, "max": 16}),
             }
         }
 
@@ -777,19 +728,20 @@ class STARFlowSampler:
     CATEGORY = "STARFlow"
     DESCRIPTION = "Generates latent samples using STARFlow reverse flow"
 
+    @torch.inference_mode(False)
+    @torch.no_grad()
     def sample(self, model, conditioning, vae, seed, cfg,
                input_image=None, jacobi=False, jacobi_th=0.001, jacobi_block_size=16,
                jacobi_max_iter=32, attn_temp=1.0, guide_top=-1,
                annealed_guidance=False,
                return_sequence=False, denoising_batch_size=1,
                disable_learnable_denoiser=False, target_noise_std=-1.0,
-               context_length=16):
+               context_length=16, batch_size=1):
 
-        # Set random seed
-        torch.manual_seed(seed)
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(seed)
-        np.random.seed(seed)
+        if attn_temp <= 0:
+            raise ValueError("attn_temp must be positive")
+        torch.manual_seed(int(seed))
+        np.random.seed(int(seed) % (2**32))
 
         # Extract model and config
         starflow_model = model["model"]
@@ -815,14 +767,14 @@ class STARFlowSampler:
         embeddings = conditioning["embeddings"]
         if cfg <= 0:
             embeddings = embeddings[:1]
+        embeddings = embeddings.repeat_interleave(batch_size, dim=0)
 
         # Generate Gaussian noise
         device = mm.get_torch_device()
         latent_channels = getattr(vae, "latent_channels", model.get("channel_size", 4))
         model_dtype = next(starflow_model.parameters()).dtype
-        batch = 1 if cfg > 0 else embeddings.shape[0]
         noise = torch.randn(
-            batch,
+            batch_size,
             latent_channels,
             latent_h,
             latent_w,
@@ -856,58 +808,40 @@ class STARFlowSampler:
                 "attn_temp": attn_temp,
                 "annealed_guidance": bool(annealed_guidance),
             })
-        sampling_kwargs["verbose"] = True
-
         embeddings = embeddings.to(device=device, dtype=model_dtype)
-
-        kv_caches = None
         if input_image is not None:
             if cfg <= 0:
                 raise ValueError("CFG must be > 0 for image-conditioned sampling")
-            input_latent = _prepare_input_image(
-                input_image, height, width, vae, device, noise_std
-            )
-            input_latent = input_latent.to(device=device, dtype=model_dtype)
-            kv_caches = starflow_model(input_latent.unsqueeze(1), embeddings, context=True)
+            input_latent = _prepare_input_image(input_image, height, width, vae, device, noise_std)
+            input_latent = input_latent.to(device=device, dtype=model_dtype).expand_as(noise)
 
-        # Forward pass (reverse mode for generation)
-        with torch.no_grad():
-            samples = starflow_model(noise, embeddings, kv_caches=kv_caches, **sampling_kwargs)
-        if kv_caches is not None:
-            del kv_caches
-            torch.cuda.empty_cache()
+        if "patcher" in model:
+            load_transformer(model["patcher"], model.get("low_vram", False))
+        elif model.get("low_vram"):
+            starflow_model.offload_device = mm.unet_offload_device()
 
-        tokenizer = conditioning.get("tokenizer")
-        text_encoder = conditioning.get("text_encoder")
-        if isinstance(samples, torch.Tensor) and tokenizer is not None and text_encoder is not None:
-            cond_noise_level = bool(metadata.get("cond_noise_level", False))
-            text_encoder_kwargs = {
-                "aspect_ratio": aspect_ratio,
-                "noise_std": noise_std if cond_noise_level else None,
-            }
-            args = SimpleNamespace(
-                finetuned_vae="",
-                vae_adapter=None,
-                return_sequence=1 if return_sequence else 0,
-                denoising_batch_size=int(denoising_batch_size),
-                disable_learnable_denoiser=bool(disable_learnable_denoiser),
-                denoiser_window=getattr(config, "denoiser_window", None),
-                local_attn_window=getattr(config, "local_attn_window", None),
-                txt_size=model.get("txt_size", getattr(config, "txt_size", 128)),
-            )
-            y_caption = [metadata.get("text", "")] * samples.size(0)
-            samples = _process_denoising(
-                samples,
-                y_caption,
-                args,
-                starflow_model,
-                text_encoder,
-                tokenizer,
-                text_encoder_kwargs,
-                noise_std,
-            )
+        kv_caches = None
+        try:
+            if input_image is not None:
+                kv_caches = starflow_model(input_latent.unsqueeze(1), embeddings, context=True)
+            progress = SamplingProgress(sampling_steps(
+                starflow_model, noise, kv_caches, jacobi, jacobi_block_size, jacobi_max_iter, context_length))
+            samples = starflow_model(noise, embeddings, kv_caches=kv_caches,
+                                     step_callback=progress, **sampling_kwargs)
+        finally:
+            for cache in kv_caches or ():
+                cache.delete()
 
-        # Return in ComfyUI LATENT format
+        if isinstance(samples, list):
+            samples = torch.cat(samples, dim=0)
+        args = SimpleNamespace(
+            return_sequence=return_sequence,
+            denoising_batch_size=denoising_batch_size,
+            disable_learnable_denoiser=disable_learnable_denoiser,
+        )
+        samples = _process_denoising(
+            samples, embeddings[:batch_size], args, starflow_model, None, None, {}, noise_std)
+        progress.finish()
         return ({"samples": samples},)
 
 

@@ -1,6 +1,7 @@
 import torch
 
-from ..config import frames_valid, latent_temporal_length, spatial_latent_size
+from ..comfy_integration.runtime import SamplingProgress, sampling_steps
+from ..config import latent_temporal_length, spatial_latent_size
 from ..vae.bridge import comfy_latent_to_starflow, starflow_to_comfy_latent
 from ..model.denoise import apply_learnable_denoiser as _apply_learnable_denoiser_fn
 
@@ -42,7 +43,7 @@ class STARFlowVSampler:
                 "jacobi_block_size": ("INT", {"default": 32, "min": 1, "max": 4096}),
                 "jacobi_max_iter": ("INT", {"default": 32, "min": 1, "max": 256}),
                 "jacobi_th": ("FLOAT", {"default": 0.001, "min": 0.0, "max": 1.0, "step": 0.0001}),
-                "attn_temp": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.01}),
+                "attn_temp": ("FLOAT", {"default": 1.0, "min": 0.01, "max": 4.0, "step": 0.01}),
                 "context_length": ("INT", {"default": 16, "min": 1, "max": 256}),
                 "apply_learnable_denoiser": ("BOOLEAN", {"default": True}),
             },
@@ -58,14 +59,37 @@ class STARFlowVSampler:
 
         scfg = model.cfg
 
-        if not frames_valid(num_frames):
-            raise ValueError(f"num_frames must be 4n+1 (VAE causal temporal compression), got {num_frames}")
-
         lt = latent_temporal_length(num_frames, scfg.vae_temporal_downsample_factor)
         lh = spatial_latent_size(height, scfg.vae_downsample_factor)
         lw = spatial_latent_size(width, scfg.vae_downsample_factor)
 
-        transformer = model.load()
+        if attn_temp <= 0:
+            raise ValueError("attn_temp must be positive")
+        window = scfg.local_attn_window
+        if window and lt > window:
+            if sampling_mode == "ancestral":
+                limit = (window - 1) * scfg.vae_temporal_downsample_factor + 1
+                raise ValueError(f"Use jacobi mode or at most {limit} frames for ancestral sampling")
+            if context_length >= window:
+                raise ValueError(f"context_length must be smaller than local_attn_window ({window})")
+        if first_frame_latent is not None:
+            if cfg <= 0:
+                raise ValueError("first-frame image conditioning (I2V) requires cfg > 0")
+            raw = first_frame_latent["samples"]
+            if raw.dim() != 5 or raw.size(2) != 1:
+                raise ValueError(
+                    f"first_frame_latent must be a single-frame (B,C,1,H,W) latent, got shape {tuple(raw.shape)}")
+            count = raw.size(0)
+            if count not in (1, batch_size):
+                raise ValueError(f"first_frame_latent batch {count} must be 1 or match batch_size {batch_size}")
+
+        # The deep cache reserves the full window, including both CFG branches.
+        tokens = (window or lt) * lh * lw // scfg.patch_size ** 2 + scfg.txt_size
+        width_bytes = scfg.top_block_channels * next(model.model.parameters()).element_size()
+        branches = batch_size * (2 if cfg > 0 else 1)
+        cache_bytes = 2 * scfg.layers_per_block[-1] * tokens * width_bytes * branches
+        activation_bytes = 8 * max(tokens, lt * lh * lw) * width_bytes * branches
+        transformer = model.load(memory_required=cache_bytes + activation_bytes)
         device = model.device
         param_dtype = next(transformer.parameters()).dtype
 
@@ -84,12 +108,7 @@ class STARFlowVSampler:
 
         kv_caches = None
         if first_frame_latent is not None:
-            if not use_cfg:
-                raise ValueError("first-frame image conditioning (I2V) requires cfg > 0")
-            raw = first_frame_latent["samples"].to(device=device, dtype=torch.float32)
-            if raw.dim() != 5 or raw.size(2) != 1:
-                raise ValueError(
-                    f"first_frame_latent must be a single-frame (B,C,1,H,W) latent, got shape {tuple(raw.shape)}")
+            raw = raw.to(device=device, dtype=torch.float32)
             if raw.shape[-2:] != (lh, lw):
                 # The source image may be encoded at its native resolution
                 # while a different output size is requested.  STARFlow builds
@@ -120,15 +139,19 @@ class STARFlowVSampler:
             bridged = bridged + noise_std * frame_noise
             img_ctx = bridged.permute(0, 2, 1, 3, 4).contiguous()  # (B,1,C,H,W)
             if img_ctx.size(0) == 1 and batch_size > 1:
-                img_ctx = img_ctx.repeat(batch_size, 1, 1, 1, 1)
+                img_ctx = img_ctx.expand(batch_size, -1, -1, -1, -1)
             img_ctx = img_ctx.to(dtype=param_dtype)
             mm.throw_exception_if_processing_interrupted()
             with torch.no_grad():
                 kv_caches = transformer(img_ctx, y, context=True)
 
+        progress = SamplingProgress(sampling_steps(
+            transformer, noise, kv_caches, sampling_mode == "jacobi",
+            jacobi_block_size, jacobi_max_iter, context_length))
         sampling_kwargs = dict(
+            step_callback=progress,
             guidance=cfg,
-            verbose=True,
+            verbose=False,
             return_sequence=False,
             jacobi=(sampling_mode == "jacobi"),
             context_length=context_length,
@@ -139,8 +162,8 @@ class STARFlowVSampler:
         else:
             sampling_kwargs.update(attn_temp=attn_temp, annealed_guidance=False)
 
-        mm.throw_exception_if_processing_interrupted()
         try:
+            mm.throw_exception_if_processing_interrupted()
             with torch.no_grad():
                 samples = transformer(noise, y, reverse=True, kv_caches=kv_caches, **sampling_kwargs)
         finally:
@@ -159,4 +182,6 @@ class STARFlowVSampler:
 
         samples = samples.permute(0, 2, 1, 3, 4).contiguous().to(torch.float32)  # (B,T,C,H,W) -> (B,C,T,H,W)
         raw_latent = starflow_to_comfy_latent(samples, scfg)
-        return ({"samples": raw_latent},)
+        progress.finish()
+        fps = conditioning.get("meta", {}).get("fps", scfg.vid_fps)
+        return ({"samples": raw_latent.to(mm.intermediate_device()), "starflow_v_fps": int(fps)},)

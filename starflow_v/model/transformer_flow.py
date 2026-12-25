@@ -8,7 +8,6 @@
 #  - misc.pe -> relative .pe import; misc.print -> builtin print
 #  - torch.distributed.all_reduce in Jacobi guarded for the
 #    non-distributed (single process) case
-# No other logic was changed.
 #
 import copy
 import tqdm
@@ -16,7 +15,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from typing import List, Tuple
+from typing import Callable, List, Tuple
 from .pe import VisionRotaryEmbeddingFast, apply_rope, get_positions
 from functools import partial
 from einops import rearrange, repeat
@@ -45,11 +44,11 @@ class KVCache:
         self.prefix_cache = None
         self.meta_data = {}
 
-    def initialize(self, num_blocks, *size):
+    def initialize(self, num_blocks, *size, device=None, dtype=None):
         self._is_empty = False
         self.num_blocks = num_blocks
         self.size = size
-        self.kv_caches = [torch.zeros(2, *size) for _ in range(num_blocks)]
+        self.kv_caches = [torch.zeros(2, *size, device=device, dtype=dtype) for _ in range(num_blocks)]
         self.kv_index = [0] * num_blocks
 
     def register_prefix_cache(self, prefix_cache):
@@ -250,6 +249,8 @@ class Attention(torch.nn.Module):
         return x
 
     def apply_attention(self, q, k, v, mask=None, temp=1.0):
+        if temp <= 0:
+            raise ValueError("attn_temp must be positive")
         scale = self.sqrt_scale**2 / temp
         is_causal = not self.non_causal
         if is_causal and q.size(2) < k.size(2) and mask is None:
@@ -509,8 +510,8 @@ class MetaBlock(torch.nn.Module):
 
         kv_cache_size = (x.size(0), self.kv_cache_size[0], kv_cache_length, self.kv_cache_size[1])
         if kv_cache.is_empty:
-            kv_cache.initialize(len(self.attn_blocks), *kv_cache_size)
-            kv_cache.to(x.device, x.dtype)
+            kv_cache.initialize(len(self.attn_blocks), *kv_cache_size,
+                                device=x.device, dtype=self.proj_in.weight.dtype)
         else:
             target_size = kv_cache_size[-2]
             if reuse_kv_cache:
@@ -624,7 +625,7 @@ class MetaBlock(torch.nn.Module):
     def reverse_step(
         self, x: torch.Tensor, t: int, kv_cache: KVCache,
         pos_embed: torch.Tensor | None = None, y: torch.Tensor | None = None,
-        attn_temp: float = 1.0, freqs_cis=None
+        attn_temp: float = 1.0, freqs_cis=None, step_callback: Callable[[], None] | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Store original dtype for sampling tensor
         original_dtype = x.dtype
@@ -656,6 +657,8 @@ class MetaBlock(torch.nn.Module):
         x = self.get_proj_out(x)
         xa, xb = x.chunk(2, dim=-1)
 
+        if step_callback is not None:
+            step_callback()
         # Convert back to original dtype for sampling computations
         return xa.to(original_dtype), xb.to(original_dtype)
 
@@ -680,9 +683,12 @@ class MetaBlock(torch.nn.Module):
         annealed_guidance: bool = False,
         rope=None,
         verbose=False,
-        kv_cache: KVCache=KVCache(),
+        kv_cache: KVCache | None = None,
+        step_callback: Callable[[], None] | None = None,
         **unused_kwargs
     ) -> torch.Tensor:
+        if self.local_attn_window and z.ndim == 5 and z.size(1) > self.local_attn_window:
+            raise ValueError("Use jacobi sampling for sequences longer than local_attn_window")
         # Ensure sampling tensors are in float32 for numerical stability
         original_dtype = z.dtype
         z = z.float()
@@ -692,6 +698,7 @@ class MetaBlock(torch.nn.Module):
             z = torch.cat([z, z], 0)
 
         # kv cache
+        kv_cache = kv_cache if kv_cache is not None else KVCache()
         reuse_kv_cache = kv_cache.prefix_cache is not None and kv_cache.kv_index[0] > 0
         kv_cache = self.initialize_kv_cache(kv_cache, z, freqs_cis, reuse_kv_cache)
 
@@ -714,7 +721,7 @@ class MetaBlock(torch.nn.Module):
         for t in tqdm.trange(T, disable=not verbose, desc='Sub-flow Sampling', leave=False):
             if reuse_kv_cache and kv_cache.kv_index[0] > t + txt_size:
                 continue
-            za, zb = self.reverse_step(x, t, kv_cache, pos_embed, y, attn_temp, freqs_cis)
+            za, zb = self.reverse_step(x, t, kv_cache, pos_embed, y, attn_temp, freqs_cis, step_callback)
             # Ensure sampling computations stay in float32
             za, zb = za.float(), zb.float()
             if not self.use_softplus:
@@ -749,6 +756,7 @@ class MetaBlock(torch.nn.Module):
                jacobi_max_iter: int = 32,
                jacobi_th: float = 0.001,
                context_length: int = None,
+               step_callback: Callable[[], None] | None = None,
                **unused_kwargs) -> torch.Tensor:
         assert self.use_sos, "Jacobi iteration requires SOS token to be used"
         assert self.pos_embed is None, "Jacobi iteration does not support positional embedding"
@@ -761,6 +769,7 @@ class MetaBlock(torch.nn.Module):
         if guidance > 0:
             z = torch.cat([z, z], 0)
         # kv cache
+        kv_cache = kv_cache if kv_cache is not None else KVCache()
         reuse_kv_cache = kv_cache.prefix_cache is not None and kv_cache.kv_index[0] > 0
         kv_cache = self.initialize_kv_cache(kv_cache, z, freqs_cis, reuse_kv_cache)
         video_length = z.size(1) if z.dim() == 5 else 1
@@ -788,7 +797,13 @@ class MetaBlock(torch.nn.Module):
 
         local_attn_window = self.local_attn_window * video_frame_size if self.local_attn_window is not None else None
         target_frame_size = z.size(1) if local_attn_window is None else min(z.size(1), local_attn_window)
-        context_size = None if local_attn_window is None else context_length * video_frame_size
+        if target_frame_size < z.size(1):
+            if context_length is None or context_length < 0:
+                raise ValueError("A nonnegative context_length is required for sliding windows")
+            context_size = context_length * video_frame_size
+            step = local_attn_window - context_size
+            if step <= 0:
+                raise ValueError("context_length must be smaller than local_attn_window")
         while target_frame_size <= z.size(1):
             while start_idx < target_frame_size:
                 chunk_size = jacobi_block_size if start_idx <= video_frame_size else jacobi_block_size * 4
@@ -834,6 +849,8 @@ class MetaBlock(torch.nn.Module):
                     global_done = local_done.clone()
                     if torch.distributed.is_available() and torch.distributed.is_initialized():
                         torch.distributed.all_reduce(global_done, op=torch.distributed.ReduceOp.MIN)
+                    if step_callback is not None:
+                        step_callback()
                     if int(global_done.item()) == 1:
                         break
 
@@ -844,17 +861,18 @@ class MetaBlock(torch.nn.Module):
             if target_frame_size >= z.size(1):
                 break
 
-            target_frame_size += local_attn_window - context_size if local_attn_window is not None else video_frame_size
+            target_frame_size += step
             target_frame_size = min(target_frame_size, z.size(1))
 
-            # re-encode the context with attention blocks
-            print(f're-encoding the context {start_idx+1-context_size}:{start_idx+1}')
+            # Re-encode the context with attention blocks.
             kv_cache.reset_kv_index()
             if self.txt_dim > 0:
                 self.reverse_step_condition(y, kv_cache, freqs_cis=freqs_cis)
+            if not context_size:
+                continue
             x_context = x_full[:, start_idx+1-context_size: start_idx+1]
             x_context_in, x_context = self.get_prepared(x_context)
-            x_context = self.get_proj_in(x_context)
+            x_context = self.get_proj_in(x_context.to(self.proj_in.weight.dtype))
             for it, block in enumerate(self.attn_blocks):
                 _kv_cache  = partial(kv_cache, it) if kv_cache is not None else None
                 x_context = block(x_context, None, freqs_cis=freqs_cis, kv_cache=_kv_cache)[0]
@@ -1144,6 +1162,17 @@ class Model(torch.nn.Module):
         # -----  DEPRECATED: not useful -------
         self.register_buffer('var', torch.ones(self.num_patches, in_channels * patch_size**2))
 
+    offload_device: torch.device | None = None
+
+    def _run_block(self, block: torch.nn.Module, fn: Callable, x: torch.Tensor, *args, **kwargs):
+        if self.offload_device is None:
+            return fn(x, *args, **kwargs)
+        try:
+            block.to(x.device)
+            return fn(x, *args, **kwargs)
+        finally:
+            block.to(self.offload_device)
+
     def patchify(self, x: List[torch.Tensor] | torch.Tensor, p: int | None = None) -> torch.Tensor:
         """Convert an image (N,C',H,W) to a sequence of patches (N,T,C')"""
         if len(x.shape) < 4:
@@ -1189,7 +1218,8 @@ class Model(torch.nn.Module):
 
         if denoiser: # forward with self-denoiser
             x = self.patchify(x)
-            x = self.learnable_self_denoiser(x, y, self.feat_rope, **kwargs)
+            block = self.learnable_self_denoiser
+            x = self._run_block(block, block, x, y, self.feat_rope, **kwargs)
             return self.unpatchify(x)
 
         logdets, outputs = [], []
@@ -1201,8 +1231,10 @@ class Model(torch.nn.Module):
         for it, block in enumerate(self.blocks[:-1]):
             if self.shallow_block_local and x.dim() == 5:  # video input
                 x = rearrange(x, 'b t h w c -> (b t) 1 h w c')
-            x, _, logdet = block(x, y.chunk(2, dim=0)[0] if self.cond_top_only and guidance > 0 else y,
-                                 self.feat_rope, kv_cache=kv_caches[-(it+1)] if kv_caches is not None else None)
+            block_y = y.chunk(2, dim=0)[0] if self.cond_top_only and guidance > 0 else y
+            x, _, logdet = self._run_block(
+                block, block, x, block_y, self.feat_rope,
+                kv_cache=kv_caches[-(it+1)] if kv_caches is not None else None)
             if self.shallow_block_local and x.dim() == 5:  # video input
                 x = rearrange(x, '(b t) 1 h w c -> b t h w c', b=outputs[0].size(0), t=outputs[0].size(1))
                 logdet = rearrange(logdet, '(b t) l c -> b t l c', b=outputs[0].size(0), t=outputs[0].size(1))
@@ -1210,9 +1242,10 @@ class Model(torch.nn.Module):
             outputs += x if isinstance(x, list) else [x]
 
         # Top block
-        x, y, logdet = self.blocks[-1](x, y, self.feat_rope_gen,
-                                       kv_cache=kv_caches[0] if kv_caches is not None else None,
-                                       guidance=guidance)
+        block = self.blocks[-1]
+        x, y, logdet = self._run_block(
+            block, block, x, y, self.feat_rope_gen,
+            kv_cache=kv_caches[0] if kv_caches is not None else None, guidance=guidance)
         outputs += [x]
         x = self.unpatchify(x)
         logdets += [logdet]
@@ -1244,8 +1277,10 @@ class Model(torch.nn.Module):
         seq: List[torch.Tensor] = [],
         **sampling_kwargs,):
         x = self.patchify(x)
-        x = (self.blocks[-1].jacobi if jacobi else self.blocks[-1].reverse)(
-            x, y, guidance, rope=self.feat_rope_gen, kv_cache=kv_caches[0], verbose=verbose, **sampling_kwargs)
+        block = self.blocks[-1]
+        x = self._run_block(
+            block, block.jacobi if jacobi else block.reverse, x, y, guidance,
+            rope=self.feat_rope_gen, kv_cache=kv_caches[0], verbose=verbose, **sampling_kwargs)
         x = self.unpatchify(x)
         if not need_caches:
             kv_caches[0].delete()
@@ -1268,8 +1303,9 @@ class Model(torch.nn.Module):
                 x = rearrange(x, 'b t h w c -> (b t) 1 h w c')
                 kv_caches[it+1]._is_empty = True
                 kv_caches[it+1].prefix_cache = None
-            x = (block.jacobi if jacobi else block.reverse)(
-                x, y, guidance, rope=self.feat_rope, kv_cache=kv_caches[it+1], verbose=verbose, **sampling_kwargs)
+            x = self._run_block(
+                block, block.jacobi if jacobi else block.reverse, x, y, guidance,
+                rope=self.feat_rope, kv_cache=kv_caches[it+1], verbose=verbose, **sampling_kwargs)
             if self.shallow_block_local and x.dim() == 5:  # video input
                 x = rearrange(x, '(b t) 1 h w c -> b t h w c', b=seq[0].size(0), t=seq[0].size(1))
             seq.append(self.unpatchify(x))
@@ -1288,10 +1324,12 @@ class Model(torch.nn.Module):
         verbose: bool = False,
         kv_caches: List[KVCache] | None = None,
         jacobi: bool = False,
+        step_callback: Callable[[], None] | None = None,
         **sampling_kwargs,
     ) -> torch.Tensor | list[torch.Tensor]:
         seq, need_caches, kv_caches = [x], (kv_caches is not None), kv_caches or [KVCache() for _ in range(len(self.blocks))]
 
+        sampling_kwargs["step_callback"] = step_callback
         # run the deep block first
         x = self.reverse_deep(x, y, guidance, verbose, kv_caches, jacobi, need_caches, seq, **sampling_kwargs)
 

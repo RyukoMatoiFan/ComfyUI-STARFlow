@@ -6,7 +6,6 @@
 #
 """
 Rotary position embedding (RoPE) helpers for the STARFlow-V transformer.
-Verbatim port of the upstream 1D/2D/3D RoPE construction, unchanged.
 """
 from math import pi, sqrt
 import torch
@@ -124,18 +123,20 @@ class VisionRotaryEmbeddingFast(nn.Module):
 
     def forward(self, pos):
         if not isinstance(pos, torch.Tensor):
-            pos = torch.tensor(pos).to(self.freqs_cos.device)
+            pos = torch.as_tensor(pos, device=getattr(self, "freqs_cos", self.freqs).device)
+        freqs = self.freqs if self.freqs.device == pos.device else self.freqs.to(pos.device)
 
         if not self.is_1d:  # this is 2D or 3D rope
             assert pos.shape[-1] > 1, "2D/3D RoPE requires multi-dimensional positions"
             freqs_all = [
-                torch.einsum('..., f -> ... f', pos[..., 0], self.freqs.to(pos.device)),
-                torch.einsum('..., f -> ... f', pos[..., 1], self.freqs.to(pos.device)),
+                torch.einsum('..., f -> ... f', pos[..., 0], freqs),
+                torch.einsum('..., f -> ... f', pos[..., 1], freqs),
             ]
             if pos.shape[-1] == 3:  # additional latent dimension (maybe text)
-                freqs_all.append(torch.einsum('..., f -> ... f', pos[..., 2], self.freqs2.to(pos.device)))
+                freqs2 = self.freqs2 if self.freqs2.device == pos.device else self.freqs2.to(pos.device)
+                freqs_all.append(torch.einsum('..., f -> ... f', pos[..., 2], freqs2))
             freqs_all = torch.cat(freqs_all, -1)
         else:
-            freqs_all = torch.einsum('..., f -> ... f', pos[..., 0], self.freqs.to(pos.device))
+            freqs_all = torch.einsum('..., f -> ... f', pos[..., 0], freqs)
         freqs_all = repeat(freqs_all, '... n -> ... (n r)', r=2)
         return freqs_all

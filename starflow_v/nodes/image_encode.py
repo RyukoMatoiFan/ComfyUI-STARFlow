@@ -57,16 +57,19 @@ class STARFlowVImageEncode:
         pixels = vae.vae_encode_crop_pixels(pixels).movedim(-1, 1)
         if vae.latent_dim != 3 or vae.not_video:
             raise TypeError("STARFlow-V Image Encode requires a video Wan2.2-TI2V VAE")
-        pixels = pixels.movedim(1, 0).unsqueeze(0)
-        memory_used = vae.memory_used_encode(pixels.shape, vae.vae_dtype)
+        pixels = pixels.unsqueeze(2)
+        memory_used = vae.memory_used_encode(pixels[:1].shape, vae.vae_dtype)
         mm.load_models_gpu([vae.patcher], memory_required=memory_used,
                            force_full_load=vae.disable_offload)
         mm.throw_exception_if_processing_interrupted()
         devices = [vae.device] if vae.device.type == "cuda" else []
         with mm.cuda_device_context(vae.device), torch.random.fork_rng(devices=devices):
             torch.manual_seed(seed)
-            pixels = vae.process_input(pixels).to(device=vae.device, dtype=vae.vae_dtype)
+            latents = []
             with torch.no_grad():
-                latent = _wan22_posterior_sample(vae.first_stage_model, pixels)
-        latent = latent.to(device=vae.output_device, dtype=vae.vae_output_dtype())
-        return ({"samples": latent},)
+                for frame in pixels.split(1):
+                    mm.throw_exception_if_processing_interrupted()
+                    frame = vae.process_input(frame).to(device=vae.device, dtype=vae.vae_dtype)
+                    latent = _wan22_posterior_sample(vae.first_stage_model, frame)
+                    latents.append(latent.to(device=vae.output_device, dtype=vae.vae_output_dtype()))
+        return ({"samples": torch.cat(latents)},)

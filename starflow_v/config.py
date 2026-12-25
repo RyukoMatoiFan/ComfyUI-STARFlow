@@ -82,12 +82,14 @@ def frames_valid(num_frames: int) -> bool:
 
 
 def latent_temporal_length(num_frames: int, temporal_downsample_factor: int = 4) -> int:
-    assert frames_valid(num_frames), f"num_frames must be 4n+1, got {num_frames}"
+    if not frames_valid(num_frames):
+        raise ValueError(f"num_frames must be 4n+1, got {num_frames}")
+    if temporal_downsample_factor <= 0 or (num_frames - 1) % temporal_downsample_factor:
+        raise ValueError("Invalid temporal downsample factor for this frame count")
     return (num_frames - 1) // temporal_downsample_factor + 1
 
 
 def spatial_latent_size(pixel_size: int, downsample_factor: int = 16) -> int:
-    assert pixel_size % downsample_factor == 0, (
-        f"spatial size {pixel_size} must be divisible by downsample_factor {downsample_factor}"
-    )
+    if pixel_size <= 0 or downsample_factor <= 0 or pixel_size % downsample_factor:
+        raise ValueError(f"spatial size {pixel_size} must be positive and divisible by {downsample_factor}")
     return pixel_size // downsample_factor

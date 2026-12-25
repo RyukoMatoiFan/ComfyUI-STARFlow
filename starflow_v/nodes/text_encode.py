@@ -1,5 +1,3 @@
-import torch
-
 from ..config import STARFlowVConfig
 
 ASPECT_RATIOS = ["1:1", "2:3", "3:2", "16:9", "9:16", "4:5", "5:4", "21:9", "9:21"]
@@ -35,15 +33,12 @@ class STARFlowVTextEncode:
         import comfy.model_management as mm
 
         device = mm.text_encoder_device()
-        offload_device = mm.text_encoder_offload_device()
 
         cfg = STARFlowVConfig()
         common_kwargs = dict(aspect_ratio=aspect_ratio, fps=fps, noise_std=noise_std)
 
-        text_encoder.to(device)
-        y_cond = text_encoder.encode([prompt], cfg.txt_size, device, **common_kwargs).cpu()
-        y_uncond = text_encoder.encode([""], cfg.txt_size, device, **common_kwargs).cpu()
-        text_encoder.to(offload_device)
+        embeddings = text_encoder.encode([prompt, ""], cfg.txt_size, device, **common_kwargs)
+        y_cond, y_uncond = embeddings.chunk(2)
 
         conditioning = {
             "cond": y_cond,
